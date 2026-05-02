@@ -2,6 +2,7 @@
 """
 VK Self-Bot с модульной архитектурой
 Работает от личной страницы через VK API
+Использует поллинг сообщений вместо Long Poll
 """
 
 import re
@@ -11,11 +12,9 @@ import time
 import ast
 import operator
 from datetime import datetime
-from threading import Timer
+from threading import Timer, Thread
 
 import vk_api
-from vk_api.longpoll import VkLongPoll, VkEventType
-from vk_api import VkUpload
 from dotenv import load_dotenv
 import pytz
 
@@ -64,6 +63,14 @@ class Database:
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT
+            )
+        ''')
+        
+        # Таблица обработанных сообщений (чтобы не дублировать)
+        self.cursor.execute('''
+            CREATE TABLE IF NOT EXISTS processed_messages (
+                message_id INTEGER PRIMARY KEY,
+                processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
         
@@ -178,6 +185,20 @@ class Database:
         self.cursor.execute("SELECT COUNT(*) FROM links")
         return self.cursor.fetchone()[0]
     
+    def is_message_processed(self, message_id):
+        """Проверка, обработано ли сообщение"""
+        self.cursor.execute("SELECT message_id FROM processed_messages WHERE message_id=?", (message_id,))
+        return self.cursor.fetchone() is not None
+    
+    def mark_message_processed(self, message_id):
+        """Отметка сообщения как обработанного"""
+        self.cursor.execute("INSERT OR IGNORE INTO processed_messages (message_id) VALUES (?)", (message_id,))
+        self.conn.commit()
+        
+        # Очистка старых записей (старше 24 часов)
+        self.cursor.execute("DELETE FROM processed_messages WHERE processed_at < datetime('now', '-1 day')")
+        self.conn.commit()
+    
     def close(self):
         """Закрытие соединения с БД"""
         self.conn.close()
@@ -263,10 +284,28 @@ class VKSelfBot:
     
     def __init__(self):
         self.db = Database()
-        self.vk_session = vk_api.VkApi(token=VK_TOKEN)
-        self.vk = self.vk_session.get_api()
-        self.longpoll = VkLongPoll(self.vk_session)
-        self.upload = VkUpload(self.vk)
+        
+        # Инициализация сессии с обработкой ошибок
+        try:
+            self.vk_session = vk_api.VkApi(token=VK_TOKEN)
+            self.vk = self.vk_session.get_api()
+            
+            # Проверяем доступность API
+            self.vk.users.get(user_ids=1)
+            print("[✓] Подключение к VK API успешно")
+            
+        except vk_api.exceptions.ApiError as e:
+            print(f"[!] Ошибка подключения к VK API: {e}")
+            print("[!] Проверьте токен в файле .env")
+            raise SystemExit(1)
+        
+        # ID текущего пользователя (владельца токена)
+        try:
+            self.self_id = self.vk.users.get()[0]['id']
+            print(f"[✓] ID бота: {self.self_id}")
+        except:
+            print("[!] Не удалось получить ID пользователя")
+            self.self_id = None
         
         # Словарь команд
         self.commands = {
@@ -286,6 +325,9 @@ class VKSelfBot:
         
         # Команды, доступные по-умолчанию (без прав)
         self.public_commands = ['help', 'ping']
+        
+        # Флаг работы
+        self.running = True
         
         # Запуск планировщика авто-пробива
         self.schedule_probiv()
@@ -326,12 +368,16 @@ class VKSelfBot:
     def send_message(self, peer_id, message, reply_to=None):
         """Отправка сообщения"""
         try:
-            self.vk.messages.send(
-                peer_id=peer_id,
-                message=message,
-                reply_to=reply_to,
-                random_id=int(time.time() * 1000)
-            )
+            params = {
+                'peer_id': peer_id,
+                'message': message,
+                'random_id': int(time.time() * 1000)
+            }
+            
+            if reply_to:
+                params['reply_to'] = reply_to
+            
+            self.vk.messages.send(**params)
         except Exception as e:
             print(f"[!] Ошибка отправки сообщения: {e}")
     
@@ -339,33 +385,36 @@ class VKSelfBot:
         """Извлечение ID пользователя из текста, ссылки или reply"""
         user_id = None
         
-        # Если ответ на сообщение
+        # Если ответ на сообщение (reply имеет наивысший приоритет)
         if reply_message:
-            user_id = reply_message.from_id
+            user_id = reply_message.get('from_id')
+            if user_id:
+                return user_id
         
-        # Поиск ID в тексте
-        if text:
-            # Шаблон @id123456 (упоминание)
-            match = re.search(r'@id(\d+)', text)
-            if match:
-                user_id = int(match.group(1))
-            
-            # Шаблон vk.com/id123456
-            match = re.search(r'vk\.com/id(\d+)', text)
-            if match:
-                user_id = int(match.group(1))
-            
-            # Шаблон [id123456|текст]
-            match = re.search(r'\[id(\d+)\|', text)
-            if match:
-                user_id = int(match.group(1))
-            
-            # Просто число (ID)
-            match = re.search(r'\b(\d{5,})\b', text)
-            if match and not user_id:
-                user_id = int(match.group(1))
+        if not text:
+            return None
         
-        return user_id
+        # 1. Шаблон [id123456|текст] — приоритетный
+        match = re.search(r'\[id(\d+)\|', text)
+        if match:
+            return int(match.group(1))
+        
+        # 2. Шаблон @id123456 (упоминание)
+        match = re.search(r'@id(\d+)', text)
+        if match:
+            return int(match.group(1))
+        
+        # 3. Шаблон vk.com/id123456
+        match = re.search(r'vk\.com/id(\d+)', text)
+        if match:
+            return int(match.group(1))
+        
+        # 4. Явное указание "id123456" или "id 123456"
+        match = re.search(r'\bid\s*(\d+)', text, re.IGNORECASE)
+        if match:
+            return int(match.group(1))
+        
+        return None
     
     def get_username(self, user_id):
         """Получение имени пользователя"""
@@ -421,9 +470,13 @@ class VKSelfBot:
         user_id = self.get_user_id_from_text(' '.join(args), reply_to) if args else None
         
         if not user_id and reply_to:
-            user_id = reply_to.from_id
+            user_id = reply_to.get('from_id')
         elif not user_id:
             user_id = peer_id  # По умолчанию — отправитель
+        
+        if not user_id:
+            self.send_message(peer_id, "❌ Не удалось определить пользователя", reply_to)
+            return
         
         try:
             username = self.get_username(user_id)
@@ -453,7 +506,12 @@ class VKSelfBot:
     
     def cmd_stats(self, peer_id, args, reply_to):
         """Статус доступа"""
-        user_id = self.get_user_id_from_text(' '.join(args), reply_to) if args else peer_id
+        if not args and not reply_to:
+            user_id = peer_id
+        else:
+            user_id = self.get_user_id_from_text(' '.join(args), reply_to)
+            if not user_id:
+                user_id = peer_id
         
         if user_id == OWNER_ID:
             self.send_message(peer_id, "👑 У вас полный доступ (Владелец)", reply_to)
@@ -470,6 +528,7 @@ class VKSelfBot:
         self.send_message(peer_id, "🏓 Pong!", reply_to)
         ping_time = round((time.time() - start_time) * 1000, 2)
         
+        time.sleep(0.5)
         status_message = f"✅ Бот активен\n⏱ Задержка: {ping_time}ms\n📡 Префикс: {self.get_prefix()}"
         self.send_message(peer_id, status_message)
     
@@ -488,7 +547,7 @@ class VKSelfBot:
         if action == 'add':
             user_id = self.get_user_id_from_text(' '.join(args[1:]), reply_to)
             if not user_id:
-                self.send_message(peer_id, "❌ Укажите пользователя", reply_to)
+                self.send_message(peer_id, "❌ Укажите пользователя через @id, ссылку или ответ на сообщение", reply_to)
                 return
             
             self.db.add_trusted(user_id, 'all')
@@ -498,7 +557,7 @@ class VKSelfBot:
         elif action == 'del':
             user_id = self.get_user_id_from_text(' '.join(args[1:]), reply_to)
             if not user_id:
-                self.send_message(peer_id, "❌ Укажите пользователя", reply_to)
+                self.send_message(peer_id, "❌ Укажите пользователя через @id, ссылку или ответ на сообщение", reply_to)
                 return
             
             self.db.del_trusted(user_id)
@@ -621,7 +680,7 @@ class VKSelfBot:
         # Получаем пользователя
         user_id = self.get_user_id_from_text(args[0], reply_to)
         if not user_id:
-            self.send_message(peer_id, "❌ Укажите пользователя", reply_to)
+            self.send_message(peer_id, "❌ Укажите пользователя через @id, ссылку или ответ на сообщение", reply_to)
             return
         
         # Количество квестов
@@ -662,7 +721,7 @@ class VKSelfBot:
         for i, (_, url) in enumerate(links, 1):
             message += f"{i}. {url}\n"
         
-        # Отправка владельцу (можно изменить peer_id)
+        # Отправка владельцу
         try:
             self.send_message(OWNER_ID, message)
             print(f"[✓] Авто-пробив отправлен в {datetime.now(MSK_TZ).strftime('%H:%M')}")
@@ -695,19 +754,61 @@ class VKSelfBot:
         self.send_quests()
         self.schedule_probiv()
     
-    # ========== ОСНОВНОЙ ЦИКЛ ==========
+    # ========== ПОЛЛИНГ СООБЩЕНИЙ ==========
     
-    def handle_message(self, event):
+    def get_unread_messages(self):
+        """Получение непрочитанных сообщений"""
+        try:
+            # Получаем последние сообщения
+            messages = self.vk.messages.getConversations(
+                count=10,  # Проверяем последние 10 диалогов
+                filter='unread'  # Только непрочитанные
+            )
+            
+            unread = []
+            
+            if 'items' in messages:
+                for conv in messages['items']:
+                    conversation = conv.get('conversation', {})
+                    last_message = conv.get('last_message', {})
+                    
+                    # Проверяем, что сообщение не прочитано
+                    if conversation.get('unread_count', 0) > 0 and last_message:
+                        message_id = last_message.get('id')
+                        
+                        # Проверяем, не обработано ли уже это сообщение
+                        if not self.db.is_message_processed(message_id):
+                            unread.append({
+                                'message_id': message_id,
+                                'peer_id': last_message.get('peer_id'),
+                                'from_id': last_message.get('from_id'),
+                                'text': last_message.get('text', ''),
+                                'reply_message': last_message.get('reply_message'),
+                                'date': last_message.get('date')
+                            })
+            
+            return unread
+            
+        except Exception as e:
+            print(f"[!] Ошибка получения сообщений: {e}")
+            return []
+    
+    def handle_message(self, message):
         """Обработка входящего сообщения"""
-        # Игнорируем свои сообщения
-        if event.from_me:
+        text = message.get('text', '')
+        peer_id = message.get('peer_id')
+        from_id = message.get('from_id')
+        message_id = message.get('message_id')
+        reply_message = message.get('reply_message')
+        
+        # Игнорируем сообщения от самого себя
+        if from_id == self.self_id:
             return
         
-        text = event.text
-        
-        # Проверка на /getquests
+        # Проверка на /getquests (без префикса)
         if text.strip().lower() == '/getquests':
-            self.cmd_links(event.peer_id, [], None)
+            self.cmd_links(peer_id, [], None)
+            self.db.mark_message_processed(message_id)
             return
         
         # Проверка на префикс
@@ -724,20 +825,26 @@ class VKSelfBot:
         command = parts[0].lower()
         args = parts[1:] if len(parts) > 1 else []
         
-        # Проверка прав
-        if not self.check_permission(event.user_id, command):
-            self.send_message(event.peer_id, "❌ У вас нет доступа к этой команде", event.message_id)
+        # Проверка прав (from_id может быть отрицательным в беседах)
+        user_id = from_id if from_id > 0 else abs(from_id)
+        
+        if not self.check_permission(user_id, command):
+            self.send_message(peer_id, "❌ У вас нет доступа к этой команде", message_id)
+            self.db.mark_message_processed(message_id)
             return
         
         # Выполнение команды
         if command in self.commands:
             try:
-                self.commands[command](event.peer_id, args, event.message_id)
+                self.commands[command](peer_id, args, message_id)
             except Exception as e:
                 error_msg = f"❌ Ошибка выполнения команды: {str(e)}"
-                self.send_message(event.peer_id, error_msg, event.message_id)
+                self.send_message(peer_id, error_msg, message_id)
         else:
-            self.send_message(event.peer_id, f"❌ Неизвестная команда: {command}", event.message_id)
+            self.send_message(peer_id, f"❌ Неизвестная команда: {command}", message_id)
+        
+        # Отмечаем сообщение как обработанное
+        self.db.mark_message_processed(message_id)
     
     def run(self):
         """Запуск бота"""
@@ -746,18 +853,31 @@ class VKSelfBot:
         print("=" * 50)
         print(f"Префикс: {self.get_prefix()}")
         print(f"Владелец: @id{OWNER_ID}")
+        print(f"Режим: Поллинг (без Long Poll)")
         print("Ожидание сообщений...")
         
         try:
-            for event in self.longpoll.listen():
-                if event.type == VkEventType.MESSAGE_NEW and event.to_me:
-                    self.handle_message(event)
+            while self.running:
+                # Получаем непрочитанные сообщения
+                unread_messages = self.get_unread_messages()
+                
+                if unread_messages:
+                    for msg in unread_messages:
+                        self.handle_message(msg)
+                
+                # Небольшая задержка, чтобы не нагружать API
+                time.sleep(1)
+                
         except KeyboardInterrupt:
             print("\n[!] Бот остановлен")
         except Exception as e:
             print(f"[!] Критическая ошибка: {e}")
         finally:
             self.db.close()
+    
+    def stop(self):
+        """Остановка бота"""
+        self.running = False
 
 # ========== ТОЧКА ВХОДА ==========
 if __name__ == '__main__':
